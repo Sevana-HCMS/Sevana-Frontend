@@ -10,6 +10,7 @@ import { LocationAutocomplete, type LocationSuggestion } from '../components/Loc
 import { useAppContext } from '../context';
 import { ApiError, apiClient, createAssistanceRequest, getAssignedVolunteerForRequest, getNotifications } from '../api';
 import { isArchivedStatus } from '../utils/requestLifecycle';
+import logo from '../Logo/logo.png';
 
 type CitizenLang = 'en' | 'si' | 'ta';
 type RequestView = 'active' | 'history';
@@ -1317,26 +1318,15 @@ export function CitizenPortal() {
   return (
     <div className={`min-h-screen bg-[#F0F4F8] pb-20 lg:pb-0 ${fontClass}`}>
       <header className="sticky top-0 z-30 bg-[#1A3A6B] text-white px-4 py-3 flex items-center justify-between shadow-sm">
-        <Link to="/citizen" className="flex items-center gap-3 cursor-pointer hover:opacity-90 transition-opacity">
+        <Link to="/citizen" className="flex shrink-0 items-center cursor-pointer hover:opacity-90 transition-opacity">
           <img
-            src="/logo.png"
-            alt="Sevana Logo"
-            className="w-8 h-8 object-contain drop-shadow-md rounded-lg bg-white/10 p-1"
-            onError={(e) => {
-              e.currentTarget.style.display = 'none';
-              e.currentTarget.nextElementSibling?.classList.remove('hidden');
-            }}
+            src={logo}
+            alt="Sevana"
+            className="h-12 w-auto shrink-0 object-contain"
           />
-          <div className="hidden w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-blue-700 flex items-center justify-center shadow-lg">
-            <ShieldCheck size={18} className="text-white" />
-          </div>
-          <div>
-            <p className="font-bold font-[Outfit] leading-none text-lg">Sevana</p>
-            <p className="text-[#60A5FA] text-[10px] font-sinhala font-medium mt-0.5">{t.brandSub}</p>
-          </div>
         </Link>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {/* Language Switcher: English / Sinhala / Tamil */}
           <div
             className="flex items-center bg-white/10 rounded-lg p-0.5 border border-white/15"

@@ -8,6 +8,7 @@ import { Card, KpiCard, Badge, Button, Modal, Input, Select, Progress, Tabs, Sea
 import { LocationAutocomplete, type LocationSuggestion } from '../components/LocationAutocomplete';
 import { useAppContext } from '../context';
 import { apiClient } from '../api';
+import { rankLocationsByDistance } from '../utils/shelterMatching';
 
 interface Shelter {
   id: string;
@@ -34,6 +35,9 @@ interface PendingRequestOption {
   affectedCount: number;
   category: string;
   location: string;
+  latitude: number | null;
+  longitude: number | null;
+  district: string;
 }
 
 interface VolunteerOption {
@@ -45,16 +49,19 @@ interface VolunteerOption {
 
 interface ShelterRequestItem {
   id: string;
+  citizenId?: string;
   citizenName: string;
   phoneNumber: string;
   peopleCount: number;
   notes: string;
   status: string;
   createdAtUtc: string;
+  canVerify?: boolean;
 }
 
 interface RosterMember {
   id: string;
+  requestId?: string;
   fullName: string;
   email?: string;
   phoneNumber?: string;
@@ -97,22 +104,106 @@ function normalizeShelterStatus(rawStatus: string, occupied: number, capacity: n
 }
 
 function normalizeRosterMember(m: any): RosterMember {
+  const peopleCount = Number(m.peopleCount ?? m.PeopleCount);
   return {
-    id: m.userId || m.UserId || m.id || m.Id || '',
+    id: m.citizenId || m.CitizenId || m.userId || m.UserId || m.id || m.Id || '',
+    requestId: m.requestId || m.RequestId || '',
     fullName: m.fullName || m.FullName || m.name || m.Name || 'Unknown',
     email: m.email || m.Email || '',
     phoneNumber: m.phoneNumber || m.PhoneNumber || '',
     role: m.role || m.Role || '',
     status: m.status || m.Status || '',
-    peopleCount: m.peopleCount ?? m.PeopleCount,
+    peopleCount: Number.isFinite(peopleCount) ? peopleCount : undefined,
     skills: Array.isArray(m.skills) ? m.skills : (Array.isArray(m.Skills) ? m.Skills : []),
     assignedAtUtc: m.assignedAtUtc || m.AssignedAtUtc || ''
+  };
+}
+
+function getRecordString(record: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' || typeof value === 'number') {
+      const normalized = String(value).trim();
+      if (normalized) return normalized;
+    }
+  }
+  return '';
+}
+
+function isRequestLinkedToShelter(request: Record<string, unknown>, shelter: Shelter): boolean {
+  const shelterObject = request.shelter || request.Shelter;
+  const nestedShelter = typeof shelterObject === 'object' && shelterObject !== null
+    ? shelterObject as Record<string, unknown>
+    : {};
+  const linkedShelterId = getRecordString(
+    request,
+    'shelterId',
+    'ShelterId',
+    'assignedShelterId',
+    'AssignedShelterId'
+  ) || getRecordString(nestedShelter, 'id', 'Id');
+  const linkedShelterName = getRecordString(
+    request,
+    'shelterName',
+    'ShelterName',
+    'assignedShelterName',
+    'AssignedShelterName'
+  ) || getRecordString(nestedShelter, 'name', 'Name');
+
+  return (!!linkedShelterId && linkedShelterId.toLowerCase() === shelter.id.toLowerCase()) ||
+    (!!linkedShelterName && linkedShelterName.toLowerCase() === shelter.name.trim().toLowerCase());
+}
+
+function normalizeAssistanceRequest(request: Record<string, unknown>): ShelterRequestItem {
+  const rawCount = request.affectedPeopleCount ?? request.AffectedPeopleCount ??
+    request.affectedCount ?? request.AffectedCount ?? request.affected ?? request.Affected ??
+    request.peopleCount ?? request.PeopleCount;
+  const count = Number(rawCount);
+  return {
+    id: getRecordString(request, 'id', 'Id', 'requestId', 'RequestId'),
+    citizenId: getRecordString(
+      request,
+      'citizenId',
+      'CitizenId',
+      'citizenUserId',
+      'CitizenUserId',
+      'requesterId',
+      'RequesterId',
+      'userId',
+      'UserId'
+    ),
+    citizenName: getRecordString(
+      request,
+      'citizenName',
+      'CitizenName',
+      'fullName',
+      'FullName',
+      'name',
+      'Name'
+    ) || 'Citizen',
+    phoneNumber: getRecordString(
+      request,
+      'citizenPhoneNumber',
+      'CitizenPhoneNumber',
+      'phoneNumber',
+      'PhoneNumber',
+      'contactNumber',
+      'ContactNumber',
+      'phone',
+      'Phone'
+    ),
+    peopleCount: Number.isFinite(count) && count > 0 ? count : 1,
+    notes: getRecordString(request, 'description', 'Description', 'notes', 'Notes'),
+    status: getRecordString(request, 'status', 'Status') || 'Assigned',
+    createdAtUtc: getRecordString(request, 'createdAtUtc', 'CreatedAtUtc'),
+    canVerify: false
   };
 }
 
 export function ShelterManagement() {
   const { user, addToast } = useAppContext();
   const [shelters, setShelters] = useState<Shelter[]>([]);
+  const [assistanceRequests, setAssistanceRequests] = useState<Record<string, unknown>[]>([]);
   const [pendingRequests, setPendingRequests] = useState<PendingRequestOption[]>([]);
   const [verifiedVolunteers, setVerifiedVolunteers] = useState<VolunteerOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -244,8 +335,7 @@ export function ShelterManagement() {
       ]);
 
       const data = Array.isArray(res) ? res : (res?.data || res?.items || []);
-      setShelters(
-        data.map((s: any) => {
+      const mappedShelters: Shelter[] = data.map((s: any) => {
           const capacity = Number(s.capacity ?? s.Capacity ?? 0) || 0;
           const occupied = Number(s.occupiedSpaces ?? s.OccupiedSpaces ?? s.occupied ?? 0) || 0;
           const lat = s.latitude ?? s.Latitude;
@@ -275,23 +365,39 @@ export function ShelterManagement() {
               '',
             managerName: s.managerName || s.ManagerName || ''
           };
-        })
+        });
+      setShelters(mappedShelters);
+      setSelectedShelter(current =>
+        current ? mappedShelters.find(shelter => shelter.id === current.id) || current : null
       );
 
       const rawReqs = Array.isArray(reqRes) ? reqRes : (reqRes?.data || reqRes?.items || []);
+      setAssistanceRequests(rawReqs);
       const activeReqs: PendingRequestOption[] = rawReqs
         .filter((r: any) => {
           const st = String(r.status || r.Status || '').toLowerCase();
-          const hasShelter = !!(r.assignedShelterName || r.AssignedShelterName);
+          const hasShelter = !!(
+            r.shelterId || r.ShelterId ||
+            r.assignedShelterId || r.AssignedShelterId ||
+            r.shelterName || r.ShelterName ||
+            r.assignedShelterName || r.AssignedShelterName
+          );
           return st !== 'delivered' && st !== 'closed' && !hasShelter;
         })
-        .map((r: any) => ({
-          id: r.id || r.Id,
-          citizenName: r.citizenName || r.CitizenName || 'Citizen',
-          affectedCount: Number(r.affectedPeopleCount ?? r.AffectedPeopleCount ?? r.affectedCount ?? 1) || 1,
-          category: r.category || r.Category || 'Assistance',
-          location: r.location || r.Location || ''
-        }));
+        .map((r: any) => {
+          const latitude = r.latitude ?? r.Latitude;
+          const longitude = r.longitude ?? r.Longitude;
+          return {
+            id: r.id || r.Id,
+            citizenName: r.citizenName || r.CitizenName || 'Citizen',
+            affectedCount: Number(r.affectedPeopleCount ?? r.AffectedPeopleCount ?? r.affectedCount ?? 1) || 1,
+            category: r.category || r.Category || 'Assistance',
+            location: r.location || r.Location || '',
+            latitude: latitude !== null && latitude !== undefined ? Number(latitude) : null,
+            longitude: longitude !== null && longitude !== undefined ? Number(longitude) : null,
+            district: r.district || r.District || r.location || r.Location || ''
+          };
+        });
       setPendingRequests(activeReqs);
 
       const rawVols = Array.isArray(volRes) ? volRes : (volRes?.data || volRes?.items || []);
@@ -325,13 +431,15 @@ export function ShelterManagement() {
       const rawReqs = Array.isArray(reqsRes) ? reqsRes : (reqsRes?.data || reqsRes?.items || []);
       setShelterRequests(
         rawReqs.map((r: any) => ({
-          id: r.id || r.Id,
-          citizenName: r.citizenName || r.CitizenName || r.fullName || 'Citizen',
-          phoneNumber: r.phoneNumber || r.PhoneNumber || r.citizenPhoneNumber || '',
-          peopleCount: Number(r.peopleCount ?? r.PeopleCount ?? r.affectedPeopleCount ?? 1) || 1,
+          id: r.id || r.Id || r.requestId || r.RequestId,
+          citizenId: r.citizenId || r.CitizenId || r.citizenUserId || r.CitizenUserId || '',
+          citizenName: r.citizenName || r.CitizenName || r.fullName || r.FullName || 'Citizen',
+          phoneNumber: r.phoneNumber || r.PhoneNumber || r.citizenPhoneNumber || r.CitizenPhoneNumber || r.contactNumber || '',
+          peopleCount: Number(r.peopleCount ?? r.PeopleCount ?? r.affectedPeopleCount ?? r.AffectedPeopleCount ?? r.affectedCount ?? 1) || 1,
           notes: r.notes || r.Notes || r.description || '',
           status: r.status || r.Status || 'Pending',
-          createdAtUtc: r.createdAtUtc || r.CreatedAtUtc || ''
+          createdAtUtc: r.createdAtUtc || r.CreatedAtUtc || '',
+          canVerify: true
         }))
       );
 
@@ -494,9 +602,11 @@ export function ShelterManagement() {
         message: `${count} person(s)${allocForm.name ? ` (${allocForm.name})` : ''} allocated to ${selectedShelter.name}.`
       });
       setAllocateModal(false);
-      setSelectedShelter(null);
       setAllocForm({ requestId: '', name: '', count: '1', needs: '' });
-      loadShelters();
+      await Promise.all([
+        loadShelters(),
+        loadShelterDetails(selectedShelter.id)
+      ]);
     } catch (error: any) {
       addToast({ type: 'error', message: error.message || 'Failed to allocate people.' });
     } finally {
@@ -539,7 +649,68 @@ export function ShelterManagement() {
   const isAwaitingVerification = (status: string) =>
     ['pending', 'submitted', 'underreview'].includes(String(status || '').toLowerCase());
 
-  const pendingShelterReqs = shelterRequests.filter(r => isAwaitingVerification(r.status));
+  const rankedPendingRequests = rankLocationsByDistance(
+    selectedShelter || { latitude: null, longitude: null, district: '' },
+    pendingRequests
+  );
+  const linkedAssistanceRequests = selectedShelter
+    ? assistanceRequests
+        .filter(request => isRequestLinkedToShelter(request, selectedShelter))
+        .map(normalizeAssistanceRequest)
+    : [];
+  const requestsById = new Map<string, ShelterRequestItem>();
+  const getRequestKey = (request: ShelterRequestItem) =>
+    request.id ? `request:${request.id}` : request.citizenId ? `citizen:${request.citizenId}` : '';
+  shelterRequests.forEach((request, index) => {
+    requestsById.set(getRequestKey(request) || `shelter-request:${index}`, request);
+  });
+  linkedAssistanceRequests.forEach((request, index) => {
+    const key = getRequestKey(request);
+    const existingEntry = [...requestsById.entries()].find(([, item]) =>
+      (request.id && item.id === request.id) ||
+      (request.citizenId && item.citizenId === request.citizenId && (!request.id || !item.id))
+    );
+    const existing = existingEntry?.[1] || (key ? requestsById.get(key) : undefined);
+    const targetKey = key || `assistance-request:${index}`;
+    if (existingEntry && existingEntry[0] !== targetKey) {
+      requestsById.delete(existingEntry[0]);
+    }
+    requestsById.set(targetKey, existing
+      ? {
+          ...existing,
+          citizenId: request.citizenId || existing.citizenId,
+          citizenName: request.citizenName !== 'Citizen' ? request.citizenName : existing.citizenName,
+          phoneNumber: request.phoneNumber || existing.phoneNumber,
+          peopleCount: Math.max(existing.peopleCount, request.peopleCount),
+          notes: request.notes || existing.notes,
+          status: request.status || existing.status,
+          createdAtUtc: request.createdAtUtc || existing.createdAtUtc,
+          canVerify: existing.canVerify
+        }
+      : request
+    );
+  });
+  const mergedShelterRequests = [...requestsById.values()];
+
+  const citizensById = new Map<string, RosterMember>();
+  roster.citizens.forEach((citizen, index) => {
+    const key = citizen.id || citizen.requestId || `roster-citizen:${index}`;
+    citizensById.set(key, citizen);
+  });
+  mergedShelterRequests.forEach(request => {
+    const key = request.citizenId || `request:${request.id}`;
+    const existing = citizensById.get(key);
+    citizensById.set(key, {
+      ...existing,
+      id: request.citizenId || existing?.id || request.id,
+      requestId: existing?.requestId || request.id,
+      fullName: request.citizenName !== 'Citizen' ? request.citizenName : existing?.fullName || 'Citizen',
+      phoneNumber: request.phoneNumber || existing?.phoneNumber,
+      peopleCount: Math.max(existing?.peopleCount || 0, request.peopleCount),
+      status: request.status || existing?.status || 'Assigned'
+    });
+  });
+  const mergedShelterCitizens = [...citizensById.values()];
 
   const statusColor = (s: Shelter) => {
     const pct = s.capacity > 0 ? s.occupied / s.capacity : 0;
@@ -757,8 +928,8 @@ export function ShelterManagement() {
             <Tabs
               tabs={[
                 { id: 'overview', label: 'Overview' },
-                { id: 'requests', label: `Requests (${pendingShelterReqs.length})` },
-                { id: 'citizens', label: `Citizens (${roster.citizens.length})` },
+                { id: 'requests', label: `Requests (${mergedShelterRequests.length})` },
+                { id: 'citizens', label: `Citizens (${mergedShelterCitizens.length})` },
                 { id: 'volunteers', label: `Volunteers (${roster.volunteers.length})` },
               ]}
               active={detailTab}
@@ -832,13 +1003,13 @@ export function ShelterManagement() {
               <div className="space-y-3 max-h-[50vh] overflow-y-auto">
                 {loadingDetails ? (
                   <p className="text-sm text-center text-[#5A7290] py-6">Loading shelter requests...</p>
-                ) : shelterRequests.length === 0 ? (
+                ) : mergedShelterRequests.length === 0 ? (
                   <p className="text-sm text-center text-[#5A7290] py-6">No citizen shelter requests yet.</p>
                 ) : (
-                  shelterRequests.map(req => {
-                    const isPending = isAwaitingVerification(req.status);
+                  mergedShelterRequests.map((req, index) => {
+                    const isPending = req.canVerify === true && isAwaitingVerification(req.status);
                     return (
-                      <div key={req.id} className="p-3.5 bg-[#F8FAFC] border border-[#CBD8E6] rounded-xl flex items-start justify-between gap-3">
+                      <div key={req.id || req.citizenId || index} className="p-3.5 bg-[#F8FAFC] border border-[#CBD8E6] rounded-xl flex items-start justify-between gap-3">
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
                             <p className="font-semibold text-sm text-[#0D1B2E]">{req.citizenName}</p>
@@ -888,10 +1059,10 @@ export function ShelterManagement() {
               <div className="space-y-2.5 max-h-[50vh] overflow-y-auto">
                 {loadingDetails ? (
                   <p className="text-sm text-center text-[#5A7290] py-6">Loading assigned citizens...</p>
-                ) : roster.citizens.length === 0 ? (
+                ) : mergedShelterCitizens.length === 0 ? (
                   <p className="text-sm text-center text-[#5A7290] py-6">No citizens currently assigned to this shelter.</p>
                 ) : (
-                  roster.citizens.map((c, idx) => (
+                  mergedShelterCitizens.map((c, idx) => (
                     <div key={c.id || idx} className="p-3 bg-[#F8FAFC] border border-[#E8EDF3] rounded-xl flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <p className="font-semibold text-sm text-[#0D1B2E] truncate">{c.fullName}</p>
@@ -903,6 +1074,9 @@ export function ShelterManagement() {
                           )}
                           {c.email && <span className="truncate">{c.phoneNumber ? '• ' : ''}{c.email}</span>}
                         </div>
+                        {c.requestId && (
+                          <p className="text-[10px] text-[#5A7290] mt-0.5">Request {c.requestId}</p>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {typeof c.peopleCount === 'number' && (
@@ -1012,9 +1186,11 @@ export function ShelterManagement() {
               onChange={(e: any) => handleSelectRequestForAllocation(e.target.value)}
               options={[
                 { value: '', label: '-- Walk-in / Manual Allocation --' },
-                ...pendingRequests.map(r => ({
+                ...rankedPendingRequests.map(r => ({
                   value: r.id,
-                  label: `${r.citizenName} (${r.affectedCount} ppl) — ${r.category}`
+                  label: `${r.citizenName} (${r.affectedCount} ppl) — ${r.category}${
+                    r.distanceKm !== null ? ` • ${r.distanceKm.toFixed(1)} km away` : ''
+                  }`
                 }))
               ]}
             />

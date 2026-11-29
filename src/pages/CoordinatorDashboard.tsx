@@ -6,6 +6,7 @@ import { apiClient } from '../api';
 import { useAppContext } from '../context';
 import { findIncidentClusters, type IncidentCluster, type RequestRecord } from '../utils/requestClustering';
 import { isArchivedStatus, normalizeRequestStatus } from '../utils/requestLifecycle';
+import { rankEligibleShelters, type RankedShelter, type ShelterMatchCandidate } from '../utils/shelterMatching';
 
 const STATUS_OPTIONS = [
   { value: 'Submitted', label: 'Submitted' },
@@ -18,6 +19,7 @@ const STATUS_OPTIONS = [
   { value: 'Completed', label: 'Completed' },
   { value: 'Closed', label: 'Closed' }
 ];
+const CORE_STATUS_OPTIONS = ['Submitted', 'Under Review', 'Assigned', 'In Progress', 'Delivered', 'Closed'];
 
 type ViewMode = 'all' | 'clusters';
 type SortMode = 'recent' | 'priority';
@@ -175,6 +177,13 @@ function normalizeStatusValue(rawStatus: string): string {
   return match ? match.value : rawStatus || 'Submitted';
 }
 
+function getAssignmentStatusPrerequisites(status: unknown): string[] {
+  const normalizedStatus = normalizeRequestStatus(status);
+  if (['submitted', 'pending'].includes(normalizedStatus)) return ['Under Review', 'Verified'];
+  if (['underreview', 'review'].includes(normalizedStatus)) return ['Verified'];
+  return [];
+}
+
 function getUrgencyVariant(urgency: string): 'danger' | 'warning' | 'info' | 'neutral' {
   const normalized = String(urgency || 'medium').toLowerCase();
   if (normalized === 'critical') return 'danger';
@@ -236,8 +245,12 @@ export function CoordinatorDashboard() {
   const { addToast } = useAppContext();
   const [stats, setStats] = useState({ crises: 0, pending: 0, volunteers: 0, capacity: 0 });
   const [requests, setRequests] = useState<RequestRecord[]>([]);
+  const [shelters, setShelters] = useState<ShelterMatchCandidate[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [shelterAllocationRequest, setShelterAllocationRequest] = useState<RequestRecord | null>(null);
+  const [selectedShelterId, setSelectedShelterId] = useState('');
+  const [isAllocatingShelter, setIsAllocatingShelter] = useState(false);
 
   const [assignmentModalOpen, setAssignmentModalOpen] = useState(false);
   const [requestsToAssign, setRequestsToAssign] = useState<string[]>([]);
@@ -252,9 +265,14 @@ export function CoordinatorDashboard() {
   const fetchDashboardData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [statsResponse, requestsResponse] = await Promise.all([
+      const [statsResponse, requestsResponse, sheltersResponse] = await Promise.all([
         apiClient('/api/v1/coordinator/stats', { method: 'GET' }),
-        apiClient('/api/v1/coordinator/requests', { method: 'GET' })
+        apiClient('/api/v1/coordinator/requests', { method: 'GET' }),
+        apiClient('/api/v1/shelters', { method: 'GET' }).catch((error: unknown) => {
+          console.error('Failed to load shelters for nearest allocation.', error);
+          addToast({ type: 'error', message: getErrorMessage(error, 'Failed to load shelters.') });
+          return [];
+        })
       ]);
 
       const statsRecord = isRecord(statsResponse) ? statsResponse : {};
@@ -269,6 +287,22 @@ export function CoordinatorDashboard() {
         (first, second) => getTimestampMs(second) - getTimestampMs(first)
       );
       setRequests(sortedRequests);
+      setShelters(getRecords(sheltersResponse).map(shelter => {
+        const capacity = getNumber(shelter, 'capacity', 'Capacity') ?? 0;
+        const occupied = getNumber(shelter, 'occupiedSpaces', 'OccupiedSpaces', 'occupied', 'Occupied') ?? 0;
+        return {
+          id: getString(shelter, 'id', 'Id'),
+          name: getString(shelter, 'name', 'Name') || 'Unnamed Shelter',
+          status: getString(shelter, 'status', 'Status'),
+          availableSpaces: Math.max(
+            0,
+            getNumber(shelter, 'availableSpaces', 'AvailableSpaces') ?? capacity - occupied
+          ),
+          district: getString(shelter, 'district', 'District'),
+          latitude: getNumber(shelter, 'latitude', 'Latitude'),
+          longitude: getNumber(shelter, 'longitude', 'Longitude')
+        };
+      }).filter(shelter => shelter.id));
     } catch (error: unknown) {
       addToast({ type: 'error', message: getErrorMessage(error, 'Failed to load coordinator data.') });
     } finally {
@@ -290,11 +324,61 @@ export function CoordinatorDashboard() {
     fetchDashboardData();
   }, [fetchDashboardData]);
 
+  const rankedSheltersForAllocation: RankedShelter[] = shelterAllocationRequest
+    ? rankEligibleShelters({
+        latitude: getNumber(shelterAllocationRequest, 'latitude', 'Latitude'),
+        longitude: getNumber(shelterAllocationRequest, 'longitude', 'Longitude'),
+        district: getString(shelterAllocationRequest, 'district', 'District', 'location', 'Location')
+      }, shelters, Math.max(1, getAffectedPeople(shelterAllocationRequest)))
+    : [];
+  const selectedShelterForAllocation = rankedSheltersForAllocation.find(
+    shelter => shelter.id === selectedShelterId
+  );
+
   const openAssignmentModal = (requestIds: string[]) => {
     setRequestsToAssign(requestIds);
     setSelectedVolunteer('');
     setAssignmentModalOpen(true);
     void fetchVolunteers();
+  };
+
+  const openShelterAllocationModal = (request: RequestRecord) => {
+    const rankedShelters = rankEligibleShelters({
+      latitude: getNumber(request, 'latitude', 'Latitude'),
+      longitude: getNumber(request, 'longitude', 'Longitude'),
+      district: getString(request, 'district', 'District', 'location', 'Location')
+    }, shelters, Math.max(1, getAffectedPeople(request)));
+    setShelterAllocationRequest(request);
+    setSelectedShelterId(rankedShelters[0]?.id || '');
+  };
+
+  const confirmShelterAllocation = async () => {
+    if (!shelterAllocationRequest || !selectedShelterId) return;
+    const selectedShelter = rankedSheltersForAllocation.find(shelter => shelter.id === selectedShelterId);
+    const requestId = getRequestId(shelterAllocationRequest);
+    if (!selectedShelter || !requestId) {
+      addToast({ type: 'error', message: 'Select an eligible shelter before allocating.' });
+      return;
+    }
+
+    setIsAllocatingShelter(true);
+    try {
+      await apiClient(`/api/v1/shelters/${selectedShelter.id}/allocate`, {
+        method: 'PUT',
+        body: JSON.stringify({ count: Math.max(1, getAffectedPeople(shelterAllocationRequest)), requestId })
+      });
+      addToast({
+        type: 'success',
+        message: `Request allocated to ${selectedShelter.name}.`
+      });
+      setShelterAllocationRequest(null);
+      setSelectedShelterId('');
+      void fetchDashboardData();
+    } catch (error: unknown) {
+      addToast({ type: 'error', message: getErrorMessage(error, 'Failed to allocate request to shelter.') });
+    } finally {
+      setIsAllocatingShelter(false);
+    }
   };
 
   const handleUpdateStatus = async (id: string, newStatus: string, successMessage?: string) => {
@@ -356,6 +440,15 @@ export function CoordinatorDashboard() {
     try {
       for (const requestId of requestsToAssign) {
         try {
+          const request = requests.find(item => getRequestId(item) === requestId);
+          const currentStatus = request ? getString(request, 'status', 'Status') : '';
+          for (const status of getAssignmentStatusPrerequisites(currentStatus)) {
+            await apiClient(`/api/v1/coordinator/requests/${requestId}/status`, {
+              method: 'PUT',
+              body: JSON.stringify({ status })
+            });
+          }
+
           await apiClient(`/api/v1/coordinator/requests/${requestId}/status`, {
             method: 'PUT',
             body: JSON.stringify({
@@ -477,6 +570,10 @@ export function CoordinatorDashboard() {
               const urgency = getString(request, 'urgency', 'Urgency', 'priority') || 'Medium';
               const timestampMs = getTimestampMs(request);
               const category = getString(request, 'category', 'Category') || 'Unknown';
+              const canAllocateShelter =
+                category.trim().toLowerCase() === 'shelter' &&
+                !isArchivedStatus(currentStatus) &&
+                !assignedShelter;
               const aiSummary = getString(request, 'aiSummary', 'AiSummary');
               const aiRecommendation = getString(request, 'aiRecommendation', 'AiRecommendation');
               const rawConfidence = getNumber(request, 'aiConfidenceScore', 'AiConfidenceScore');
@@ -634,16 +731,33 @@ export function CoordinatorDashboard() {
                         Reopen
                       </Button>
                     ) : (
-                      <select
-                        className="bg-white border border-[#CBD8E6] text-[#0D1B2E] text-xs rounded-lg focus:ring-[#1A3A6B] focus:border-[#1A3A6B] block w-full p-2 disabled:opacity-50"
-                        value={currentStatus}
-                        onChange={(event) => void handleUpdateStatus(requestId, event.target.value)}
-                        disabled={isUpdating}
-                      >
-                        {STATUS_OPTIONS.map(option => (
-                          <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
-                      </select>
+                      <div className="space-y-2">
+                        <select
+                          className="bg-white border border-[#CBD8E6] text-[#0D1B2E] text-xs rounded-lg focus:ring-[#1A3A6B] focus:border-[#1A3A6B] block w-full p-2 disabled:opacity-50"
+                          value={currentStatus}
+                          onChange={(event) => void handleUpdateStatus(requestId, event.target.value)}
+                          disabled={isUpdating}
+                        >
+                          {!CORE_STATUS_OPTIONS.includes(currentStatus) && (
+                            <option value={currentStatus} disabled>{currentStatus}</option>
+                          )}
+                          {CORE_STATUS_OPTIONS.map(status => (
+                            <option key={status} value={status}>{status}</option>
+                          ))}
+                        </select>
+                        {canAllocateShelter && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon={<Home size={13} />}
+                            className="w-full whitespace-nowrap"
+                            onClick={() => openShelterAllocationModal(request)}
+                            disabled={isUpdating || isAllocatingShelter}
+                          >
+                            Allocate Nearest Shelter
+                          </Button>
+                        )}
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -814,11 +928,28 @@ export function CoordinatorDashboard() {
                               {cluster.requests.map((request, index) => {
                                 const id = getRequestId(request);
                                 const description = getString(request, 'description', 'Description');
+                                const category = getString(request, 'category', 'Category');
+                                const status = getString(request, 'status', 'Status');
+                                const hasAssignedShelter = getString(request, 'assignedShelterName', 'AssignedShelterName');
                                 return (
                                   <li key={id || index} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                                     <span className="font-medium text-[#0D1B2E]">{getString(request, 'citizenName', 'CitizenName') || 'Unknown Citizen'}</span>
                                     <span className="text-[#5A7290]">{description || 'No description provided'}</span>
-                                    <StatusBadge status={normalizeStatusValue(getString(request, 'status', 'Status') || 'Submitted')} />
+                                    <div className="flex items-center gap-2">
+                                      <StatusBadge status={normalizeStatusValue(status || 'Submitted')} />
+                                      {category.trim().toLowerCase() === 'shelter' &&
+                                        !isArchivedStatus(status) &&
+                                        !hasAssignedShelter && (
+                                          <Button
+                                            size="sm"
+                                            variant="outline"
+                                            onClick={() => openShelterAllocationModal(request)}
+                                            disabled={isAllocatingShelter}
+                                          >
+                                            Allocate Nearest Shelter
+                                          </Button>
+                                        )}
+                                    </div>
                                   </li>
                                 );
                               })}
@@ -901,6 +1032,83 @@ export function CoordinatorDashboard() {
             )}
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={shelterAllocationRequest !== null}
+        onClose={() => {
+          if (isAllocatingShelter) return;
+          setShelterAllocationRequest(null);
+          setSelectedShelterId('');
+        }}
+        title="Allocate Nearest Shelter"
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setShelterAllocationRequest(null);
+                setSelectedShelterId('');
+              }}
+              disabled={isAllocatingShelter}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => void confirmShelterAllocation()}
+              disabled={!selectedShelterForAllocation || isAllocatingShelter}
+            >
+              {isAllocatingShelter ? 'Allocating...' : 'Confirm Allocation'}
+            </Button>
+          </>
+        }
+      >
+        {shelterAllocationRequest && (
+          <div className="space-y-3">
+            <p className="text-sm text-[#5A7290]">
+              Choose an open shelter with enough space for {Math.max(1, getAffectedPeople(shelterAllocationRequest))} affected people.
+            </p>
+            {rankedSheltersForAllocation.length > 0 ? (
+              <>
+                <div>
+                  <label className="text-sm font-medium text-[#0D1B2E] block mb-1.5" htmlFor="nearest-shelter-select">
+                    Eligible shelters
+                  </label>
+                  <select
+                    id="nearest-shelter-select"
+                    className="bg-white border border-[#CBD8E6] text-[#0D1B2E] text-sm rounded-xl focus:ring-[#1A3A6B] focus:border-[#1A3A6B] block w-full p-3"
+                    value={selectedShelterId}
+                    onChange={event => setSelectedShelterId(event.target.value)}
+                    disabled={isAllocatingShelter}
+                  >
+                    {rankedSheltersForAllocation.map((shelter, index) => (
+                      <option key={shelter.id} value={shelter.id}>
+                        {index + 1}. {shelter.name}
+                        {shelter.distanceKm !== null ? ` • ${shelter.distanceKm.toFixed(1)} km` : ' • Same district'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {selectedShelterForAllocation && (
+                  <div className="rounded-lg border border-[#BBF7D0] bg-[#F0FDF4] p-3 text-sm">
+                    <p className="font-medium text-[#166534]">{selectedShelterForAllocation.name}</p>
+                    <p className="mt-1 text-xs text-[#166534]">
+                      {selectedShelterForAllocation.distanceKm !== null
+                        ? `${selectedShelterForAllocation.distanceKm.toFixed(1)} km away`
+                        : 'Matched by district (coordinates unavailable)'}
+                      {' · '}{selectedShelterForAllocation.availableSpaces} spaces available
+                    </p>
+                  </div>
+                )}
+              </>
+            ) : (
+              <p className="rounded-lg border border-[#FECACA] bg-[#FFF1F2] p-3 text-sm text-[#B91C1C]">
+                No open shelter has enough spaces with the available location information.
+              </p>
+            )}
+          </div>
+        )}
       </Modal>
     </Layout>
   );

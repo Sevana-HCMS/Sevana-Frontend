@@ -35,6 +35,13 @@ function normalizeDistrict(address?: NominatimAddress): string {
   return district.replace(/\s+District$/i, '').trim();
 }
 
+function sanitizeSearchQuery(query: string): string {
+  return query
+    .trim()
+    .replace(/^(?:no\.?\s*)?\d+(?:\/[a-z0-9-]+)?(?:\s*[,.-]\s*|\s+|$)/i, '')
+    .trim();
+}
+
 export function LocationAutocomplete({
   value,
   onChange,
@@ -61,6 +68,16 @@ export function LocationAutocomplete({
       return;
     }
 
+    const searchQuery = sanitizeSearchQuery(value);
+    if (!searchQuery) {
+      setSuggestions([]);
+      setIsOpen(true);
+      setHasSearched(true);
+      setSearchFailed(false);
+      setActiveIndex(-1);
+      return;
+    }
+
     setSuggestions([]);
     setIsOpen(false);
     setActiveIndex(-1);
@@ -75,7 +92,7 @@ export function LocationAutocomplete({
           addressdetails: '1',
           countrycodes: 'lk',
           limit: '5',
-          q: value.trim(),
+          q: searchQuery,
         });
         const response = await fetch(
           `https://nominatim.openstreetmap.org/search?${params.toString()}`,
@@ -211,7 +228,9 @@ export function LocationAutocomplete({
           ))}
           {hasSearched && suggestions.length === 0 && (
             <p className="px-3 py-2.5 text-xs text-[#5A7290]">
-              {searchFailed ? 'Address search is unavailable. Please try again.' : 'No results found.'}
+              {searchFailed
+                ? 'Address search is unavailable. Please try again.'
+                : 'No results found. Try a shorter road, town, or landmark name.'}
             </p>
           )}
         </div>
